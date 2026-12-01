@@ -1,5 +1,6 @@
 // Model Lister Server - single-file HTTP server (raw TcpListener, no HTTP.sys / no admin needed)
-// Registers OpenAI-compatible LLM servers, crawls their /v1/models and acts as a routing gateway.
+// Registers OpenAI-compatible LLM servers, crawls their /v1/models (with a /health tie-breaker
+// so a broken listing never opens the circuit on a live server) and acts as a routing gateway.
 // Build with the Windows built-in .NET Framework C# compiler (see build.ps1). C# 5 compatible.
 // Settings (port + server list) persist in config.json next to the exe; logs are in-memory only (GET /api/logs).
 using System;
@@ -238,6 +239,13 @@ namespace ModelListerServer
         // (only that server's models/aliases go away; the rest keeps answering at full speed)
         private readonly Dictionary<string, DateTime> _skipUntil = new Dictionary<string, DateTime>(); // serverId -> next probe
         private readonly Dictionary<string, int> _failStreak = new Dictionary<string, int>();
+        // last-known modelIds per server: when a probe fails, the routes are carried over
+        // instead of dropped, so a transient blip does not 404 the clients (see RefreshRoutes)
+        private readonly Dictionary<string, List<string>> _lastServerModels = new Dictionary<string, List<string>>();
+        // requests currently being forwarded, per server: a server with live traffic is
+        // alive by definition, so its models are never removed while a stream runs
+        // (even if its /v1/models probe fails or answers without the model)
+        private readonly Dictionary<string, int> _inflight = new Dictionary<string, int>();
         private readonly object _refreshGate = new object(); // serialize table rebuilds
 
         private readonly object _logLock = new object();
@@ -246,7 +254,8 @@ namespace ModelListerServer
 
         private static readonly string[] GatewayPaths =
             { "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/rerank" };
-        private const int GatewayTimeoutMs = 300000; // generation can take a while
+        private const int GatewayTimeoutMs = 300000;     // wait for response headers (a queued generation can take a while)
+        private const int StreamIdleTimeoutMs = 1800000; // between bytes while streaming: long thinking pauses must not cut an SSE stream
 
         public Server(ServerConfig cfg, string baseDir)
         {
@@ -563,6 +572,42 @@ namespace ModelListerServer
             return b == null ? null : b + "/models";
         }
 
+        // root of the server's web (scheme://host[:port]) + /health: the liveness endpoint
+        // both Strata and Maya answer in milliseconds, with no FIFO and no model listing
+        private static string HealthUrl(string raw)
+        {
+            string u = (raw ?? "").Trim().TrimEnd('/');
+            if (u.Length == 0) return null;
+            if (!Regex.IsMatch(u, @"^https?://", RegexOptions.IgnoreCase)) u = "http://" + u;
+            u = Regex.Replace(u, @"/(models|v\d+.*)$", "", RegexOptions.IgnoreCase);
+            return u + "/health";
+        }
+
+        // /health as a tie-breaker when the model listing failed: any HTTP status below 500
+        // (even a 401 or a 404 from a server without /health) is the machine's own web stack
+        // answering, so it is alive; a timeout or a refused connection means it is really down.
+        private static bool HealthOk(string urlRaw, string key)
+        {
+            string target = HealthUrl(urlRaw);
+            if (target == null) return false;
+            try
+            {
+                var wr = (HttpWebRequest)WebRequest.Create(target);
+                wr.Method = "GET";
+                wr.Timeout = 8000;
+                wr.ReadWriteTimeout = 8000;
+                if (!string.IsNullOrEmpty(key)) wr.Headers.Add("Authorization", "Bearer " + key);
+                using (var resp = (HttpWebResponse)wr.GetResponse())
+                    return (int)resp.StatusCode < 500;
+            }
+            catch (WebException we)
+            {
+                var hr = we.Response as HttpWebResponse;
+                return hr != null && (int)hr.StatusCode < 500;
+            }
+            catch { return false; }
+        }
+
         // ---------- crawl one server ----------
 
         private Dictionary<string, object> Probe(string urlRaw, string key)
@@ -609,15 +654,15 @@ namespace ModelListerServer
                 string msg = we.Response != null
                     ? "HTTP " + (int)((HttpWebResponse)we.Response).StatusCode
                     : we.Message;
-                return Fail(target, sw, msg);
+                return Fail(target, sw, msg, HealthOk(urlRaw, key));
             }
             catch (Exception e)
             {
-                return Fail(target, sw, e.Message);
+                return Fail(target, sw, e.Message, HealthOk(urlRaw, key));
             }
         }
 
-        private static Dictionary<string, object> Fail(string target, Stopwatch sw, string msg)
+        private static Dictionary<string, object> Fail(string target, Stopwatch sw, string msg, bool healthOk)
         {
             return new Dictionary<string, object>
             {
@@ -625,6 +670,7 @@ namespace ModelListerServer
                 { "endpoint", target },
                 { "latencyMs", (int)sw.ElapsedMilliseconds },
                 { "error", msg },
+                { "healthOk", healthOk },
             };
         }
 
@@ -676,17 +722,38 @@ namespace ModelListerServer
                     if (!good)
                     {
                         string msg = errv == null ? "probe failed" : errv.ToString();
-                        // back off 15s,30,60,120,... capped at 10min until it answers again
+                        // the model listing failed but /health answered: that is a broken
+                        // enumeration, not a dead server (and /v1/models legitimately
+                        // returns an empty list right after an engine unloads). Do not
+                        // open the circuit, do not back off; the models stay through the
+                        // carry-over below, which runs for every server not answered.
+                        object hv;
+                        if (job.Result != null && job.Result.TryGetValue("healthOk", out hv) && hv is bool && (bool)hv)
+                        {
+                            Log("models list failed: " + s.Name + " (" + msg + ") - health OK, models kept, no backoff");
+                            continue;
+                        }
+                        // back off 15s,30,60,120,... capped at 10min until it answers again.
+                        // While a request is in flight the server is alive even if it does
+                        // not answer probes (it is busy generating), so retry promptly.
                         int streak;
-                        lock (_routeLock) { _failStreak.TryGetValue(s.Id, out streak); }
+                        bool liveProbe;
+                        lock (_routeLock)
+                        {
+                            _failStreak.TryGetValue(s.Id, out streak);
+                            int c;
+                            liveProbe = _inflight.TryGetValue(s.Id, out c) && c > 0;
+                        }
                         streak++;
-                        int waitSec = Math.Min(600, 15 * (1 << Math.Min(streak - 1, 5)));
+                        int waitSec = liveProbe ? 15 : Math.Min(600, 15 * (1 << Math.Min(streak - 1, 5)));
                         lock (_routeLock)
                         {
                             _failStreak[s.Id] = streak;
                             _skipUntil[s.Id] = DateTime.UtcNow.AddSeconds(waitSec);
                         }
-                        Log("server down: " + s.Name + " (" + msg + ") - disabled for " + waitSec + "s");
+                        Log("server down: " + s.Name + " (" + msg + ") - " +
+                            (liveProbe ? "request in flight, will re-probe in 15s (models kept)"
+                                       : "disabled for " + waitSec + "s (last-known models kept)"));
                         continue;
                     }
                     lock (_routeLock)
@@ -714,6 +781,37 @@ namespace ModelListerServer
                     perServer[s.Id] = ids;
                 }
 
+                // models must never disappear while their server is merely busy: a live
+                // Strata/Maya server can stop answering /v1/models (or answer without the
+                // model) exactly while it is generating the stream a client depends on.
+                // Carry over the last-known routes for every server that did not answer
+                // this round, and also for answered servers while they have a request in
+                // flight. Tables rebuild when a server answers again; once traffic drains,
+                // a truly-removed model disappears and clients get a clean 404.
+                foreach (var s in snapshot)
+                {
+                    bool answered = perServer.ContainsKey(s.Id);
+                    List<string> lastIds = null;
+                    bool live = false;
+                    lock (_routeLock)
+                    {
+                        _lastServerModels.TryGetValue(s.Id, out lastIds);
+                        int c;
+                        live = _inflight.TryGetValue(s.Id, out c) && c > 0;
+                    }
+                    if (answered && !live) continue;
+                    if (lastIds == null || _routes == null) continue;
+                    foreach (string mid in lastIds)
+                    {
+                        List<RouteTarget> tlist;
+                        if (!_routes.TryGetValue(mid, out tlist)) continue;
+                        var mine = new List<RouteTarget>();
+                        foreach (var t in tlist)
+                            if (t.Srv != null && t.Srv.Id == s.Id) mine.Add(t);
+                        if (mine.Count > 0 && !routes.ContainsKey(mid)) routes[mid] = mine;
+                    }
+                }
+
                 // bind user aliases: one stable name per server -> its (first) model
                 var aliasTargets = new Dictionary<string, RouteTarget>();
                 var aliasReal = new Dictionary<string, string>(); // alias -> bound modelId
@@ -721,7 +819,25 @@ namespace ModelListerServer
                 {
                     if (s.Alias.Length == 0) continue;
                     List<string> ids;
-                    if (!perServer.TryGetValue(s.Id, out ids) || ids.Count == 0) continue;
+                    if (!perServer.TryGetValue(s.Id, out ids) || ids.Count == 0)
+                    {
+                        // the server failed this round: keep its alias bound to the
+                        // last-known model carried over above, so the stable name does
+                        // not vanish and 404
+                        List<string> lastIds = null;
+                        lock (_routeLock) _lastServerModels.TryGetValue(s.Id, out lastIds);
+                        if (lastIds == null || lastIds.Count == 0) continue;
+                        if (aliasTargets.ContainsKey(s.Alias) || routes.ContainsKey(s.Alias)) continue;
+                        List<RouteTarget> tlist;
+                        if (!routes.TryGetValue(lastIds[0], out tlist)) continue;
+                        RouteTarget mine = null;
+                        foreach (var t in tlist)
+                            if (t.Srv != null && t.Srv.Id == s.Id) { mine = t; break; }
+                        if (mine == null) continue;
+                        aliasTargets[s.Alias] = mine;
+                        aliasReal[s.Alias] = lastIds[0];
+                        continue;
+                    }
                     if (ids.Count > 1) Log("note: " + s.Name + " returned " + ids.Count + " models, alias \"" + s.Alias + "\" binds the first one");
                     if (routes.ContainsKey(s.Alias))
                     {
@@ -733,8 +849,17 @@ namespace ModelListerServer
                         Log("duplicate alias \"" + s.Alias + "\", skipped");
                         continue;
                     }
+                    // the bound model may be listed by several servers: bind the alias to
+                    // THIS server's own target (routes[id][0] would silently pick whichever
+                    // server is configured first, e.g. alias "aemeath" landing on Venus)
                     string bound = ids[0];
-                    aliasTargets[s.Alias] = routes[bound][0];
+                    List<RouteTarget> boundList;
+                    if (!routes.TryGetValue(bound, out boundList)) continue;
+                    RouteTarget own = null;
+                    foreach (var t in boundList)
+                        if (t.Srv != null && t.Srv.Id == s.Id) { own = t; break; }
+                    if (own == null) continue;
+                    aliasTargets[s.Alias] = own;
                     aliasReal[s.Alias] = bound;
                 }
 
@@ -755,6 +880,10 @@ namespace ModelListerServer
                         }
                     }
 
+                    // non-empty lists only: a busy engine that temporarily answers zero
+                    // models must not wipe the last-known list the carry-over relies on
+                    foreach (var kv2 in perServer)
+                        if (kv2.Value.Count > 0) _lastServerModels[kv2.Key] = kv2.Value;
                     _routes = routes;
                     _aliasTargets = aliasTargets;
                     _aliasReal = aliasReal;
@@ -889,55 +1018,72 @@ namespace ModelListerServer
             byte[] ob = Encoding.UTF8.GetBytes(outBody);
             string clientAuth = req.Header("authorization");
 
-            // connection reuse can hit a dead TLS keep-alive socket: retry once with a fresh one
-            HttpWebResponse resp = null;
-            string lastErr = null;
-            for (int attempt = 0; attempt < 2 && resp == null; attempt++)
+            // in-flight marker: while this request runs, RefreshRoutes keeps this server's
+            // models in the table (and re-probes it fast when it fails) — a server that is
+            // streaming is alive even when it does not answer /v1/models
+            string inFlightId = t.Srv.Id;
+            lock (_routeLock) { int cnt0; _inflight.TryGetValue(inFlightId, out cnt0); _inflight[inFlightId] = cnt0 + 1; }
+            try
             {
-                var wr = (HttpWebRequest)WebRequest.Create(targetUrl);
-                wr.Method = "POST";
-                wr.ContentType = "application/json";
-                wr.Timeout = GatewayTimeoutMs;
-                wr.ReadWriteTimeout = GatewayTimeoutMs;
-                if (attempt > 0) wr.KeepAlive = false;
-                if (!string.IsNullOrEmpty(t.Srv.Key))
+                // connection reuse can hit a dead TLS keep-alive socket: retry once with a fresh one
+                HttpWebResponse resp = null;
+                string lastErr = null;
+                for (int attempt = 0; attempt < 2 && resp == null; attempt++)
                 {
-                    wr.Headers.Add("Authorization", "Bearer " + t.Srv.Key);
+                    var wr = (HttpWebRequest)WebRequest.Create(targetUrl);
+                    wr.Method = "POST";
+                    wr.ContentType = "application/json";
+                    wr.Timeout = GatewayTimeoutMs;
+                    wr.ReadWriteTimeout = StreamIdleTimeoutMs; // response may go quiet for minutes mid-generation
+                    if (attempt > 0) wr.KeepAlive = false;
+                    if (!string.IsNullOrEmpty(t.Srv.Key))
+                    {
+                        wr.Headers.Add("Authorization", "Bearer " + t.Srv.Key);
+                    }
+                    else if (!string.IsNullOrEmpty(clientAuth))
+                    {
+                        // only pass the client's key through when the target has none configured
+                        wr.Headers.Add("Authorization", clientAuth);
+                    }
+                    try
+                    {
+                        wr.ContentLength = ob.Length;
+                        using (var rq = wr.GetRequestStream()) rq.Write(ob, 0, ob.Length);
+                        resp = (HttpWebResponse)wr.GetResponse();
+                    }
+                    catch (WebException we)
+                    {
+                        resp = we.Response as HttpWebResponse; // upstream error status: pass through as-is
+                        if (resp == null)
+                            lastErr = we.Status == WebExceptionStatus.Timeout || we.Status == WebExceptionStatus.RequestCanceled
+                                ? "アップストリームがタイムアウトしました" : we.Message;
+                    }
+                    catch (Exception io)
+                    {
+                        lastErr = io.Message;
+                    }
+                    if (resp == null && attempt == 0)
+                        Log("gateway retry: " + lastErr);
                 }
-                else if (!string.IsNullOrEmpty(clientAuth))
+                if (resp == null)
                 {
-                    // only pass the client's key through when the target has none configured
-                    wr.Headers.Add("Authorization", clientAuth);
+                    Log("gateway error: " + lastErr);
+                    SendJson(stream, 502, "{\"error\":\"転送に失敗しました: " + Util.Esc(lastErr) + "\",\"target\":\"" + Util.Esc(t.Srv.Name) + "\",\"url\":\"" + Util.Esc(targetUrl) + "\"}");
+                    return;
                 }
-                try
-                {
-                    wr.ContentLength = ob.Length;
-                    using (var rq = wr.GetRequestStream()) rq.Write(ob, 0, ob.Length);
-                    resp = (HttpWebResponse)wr.GetResponse();
-                }
-                catch (WebException we)
-                {
-                    resp = we.Response as HttpWebResponse; // upstream error status: pass through as-is
-                    if (resp == null)
-                        lastErr = we.Status == WebExceptionStatus.Timeout || we.Status == WebExceptionStatus.RequestCanceled
-                            ? "アップストリームがタイムアウトしました" : we.Message;
-                }
-                catch (Exception io)
-                {
-                    lastErr = io.Message;
-                }
-                if (resp == null && attempt == 0)
-                    Log("gateway retry: " + lastErr);
-            }
-            if (resp == null)
-            {
-                Log("gateway error: " + lastErr);
-                SendJson(stream, 502, "{\"error\":\"転送に失敗しました: " + Util.Esc(lastErr) + "\",\"target\":\"" + Util.Esc(t.Srv.Name) + "\",\"url\":\"" + Util.Esc(targetUrl) + "\"}");
-                return;
-            }
 
-            using (resp)
-                StreamChunked(stream, resp);
+                using (resp)
+                    StreamChunked(stream, resp);
+            }
+            finally
+            {
+                lock (_routeLock)
+                {
+                    int cnt1;
+                    if (_inflight.TryGetValue(inFlightId, out cnt1) && cnt1 > 1) _inflight[inFlightId] = cnt1 - 1;
+                    else _inflight.Remove(inFlightId);
+                }
+            }
         }
 
         // streams the upstream response to the client with chunked transfer-encoding (SSE safe)
