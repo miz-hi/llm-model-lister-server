@@ -246,6 +246,11 @@ namespace ModelListerServer
         // alive by definition, so its models are never removed while a stream runs
         // (even if its /v1/models probe fails or answers without the model)
         private readonly Dictionary<string, int> _inflight = new Dictionary<string, int>();
+        // a server can answer 200 with an empty model list while it loads/swaps a model;
+        // keep its last-known routes for EmptyGraceSec before accepting the empty list as
+        // a real removal (otherwise the models vanish and clients get a silent 404)
+        private readonly Dictionary<string, DateTime> _emptySince = new Dictionary<string, DateTime>();
+        private const int EmptyGraceSec = 180;
         private readonly object _refreshGate = new object(); // serialize table rebuilds
 
         private readonly object _logLock = new object();
@@ -791,6 +796,9 @@ namespace ModelListerServer
                 foreach (var s in snapshot)
                 {
                     bool answered = perServer.ContainsKey(s.Id);
+                    List<string> freshIds = null;
+                    bool hasFresh = answered && perServer.TryGetValue(s.Id, out freshIds) && freshIds.Count > 0;
+                    bool emptyList = answered && !hasFresh;
                     List<string> lastIds = null;
                     bool live = false;
                     lock (_routeLock)
@@ -799,8 +807,50 @@ namespace ModelListerServer
                         int c;
                         live = _inflight.TryGetValue(s.Id, out c) && c > 0;
                     }
-                    if (answered && !live) continue;
+
+                    if (hasFresh)
+                    {
+                        // authoritative fresh list: clear any pending empty grace
+                        lock (_routeLock) _emptySince.Remove(s.Id);
+                        if (!live) continue;
+                    }
+
+                    // A 200 with an empty list is not proof that a model was really removed:
+                    // a busy engine can answer [] while it loads or swaps a model. Keep the
+                    // last-known routes for a grace period, then accept the empty list so a
+                    // genuinely unloaded model still goes away eventually.
+                    if (emptyList && !live)
+                    {
+                        DateTime since;
+                        bool expired;
+                        lock (_routeLock)
+                        {
+                            if (!_emptySince.TryGetValue(s.Id, out since))
+                            {
+                                since = now;
+                                _emptySince[s.Id] = since;
+                            }
+                            expired = (now - since).TotalSeconds >= EmptyGraceSec;
+                        }
+                        if (expired)
+                        {
+                            lock (_routeLock)
+                            {
+                                _lastServerModels.Remove(s.Id);
+                                _emptySince.Remove(s.Id);
+                            }
+                            Log("models list empty: " + s.Name + " (treated as removed after " +
+                                EmptyGraceSec + "s)");
+                            continue;
+                        }
+                    }
+
                     if (lastIds == null || _routes == null) continue;
+                    // Merge this server's own last-known targets even when the same model id
+                    // is also served by another server. A shared model id (e.g. the same
+                    // Qwen build on Venus and Aemeath) used to make this skip the carried
+                    // target, so a transient probe failure silently unbound that server's
+                    // alias while leaving the shared model id visible via the other server.
                     foreach (string mid in lastIds)
                     {
                         List<RouteTarget> tlist;
@@ -808,7 +858,16 @@ namespace ModelListerServer
                         var mine = new List<RouteTarget>();
                         foreach (var t in tlist)
                             if (t.Srv != null && t.Srv.Id == s.Id) mine.Add(t);
-                        if (mine.Count > 0 && !routes.ContainsKey(mid)) routes[mid] = mine;
+                        if (mine.Count == 0) continue;
+                        List<RouteTarget> dest;
+                        if (!routes.TryGetValue(mid, out dest)) { dest = new List<RouteTarget>(); routes[mid] = dest; }
+                        foreach (var t in mine)
+                        {
+                            bool present = false;
+                            foreach (var d in dest)
+                                if (d.Srv != null && d.Srv.Id == s.Id) { present = true; break; }
+                            if (!present) dest.Add(t);
+                        }
                     }
                 }
 
